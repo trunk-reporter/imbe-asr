@@ -179,6 +179,10 @@ python -m src.eval checkpoints/best.pth \
 python -m src.inference --checkpoint checkpoints/best.pth \
     --dvcf-file path/to/call.dvcf
 
+# Inference directly on a sdrtrunk P25 Phase 1 .mbe call
+python -m src.inference --checkpoint checkpoints/best.pth \
+    --mbe-file path/to/call.mbe
+
 # Watch directory for live transcription
 python -m src.inference --checkpoint checkpoints/best.pth \
     --watch ~/trunk-recorder/audio/
@@ -189,6 +193,28 @@ torchrun --nproc_per_node=2 scripts/finetune_p25.py \
     --p25-dir data/p25_labeled --base-mmap data/packed \
     --epochs 15 --lr 3e-5 --amp
 ```
+
+### sdrtrunk MBE input
+
+Version 2 sdrtrunk JSON `.mbe` calls containing P25 Phase 1 IMBE are accepted
+directly. The reader deinterleaves, error-corrects and unpacks each 18-byte radio
+frame before using the existing feature extraction and model. No intermediate
+`.dvcf` file or model change is required. AMBE/AMBE+2 protocols and encrypted calls
+are rejected; this does not change what sdrtrunk can record.
+
+Use `--mbe-file` above, pass `.mbe` paths to `scripts/transcribe_p25.py`,
+`scripts/transcribe_base.py` or `scripts/transcribe_large.py`, or upload a file
+named `call.mbe` to `POST /v1/audio/transcriptions`. Directory watchers accept both
+`.dvcf` and `.mbe` files, skip files present at startup, and retry incomplete MBE
+JSON after the file changes. The existing live TCP wire format is unchanged.
+
+Like DVCF input, MBE input uses the existing error/zero-energy filtering and
+concatenates accepted frames; it does not insert silence for timestamp gaps or
+apply software-encoder delay trimming. MBE input is limited to 32 MiB per call.
+
+Run input tests with `python -m unittest discover -s tests -v` (HTTP tests also
+need the server requirements and `httpx`). Fixtures are synthetic; model prediction
+and feature extraction are stubbed in entry-point tests, so no weights are needed.
 
 ## Project Structure
 
@@ -245,7 +271,7 @@ docker run -p 8000:8000 \
 ```
 
 Endpoints:
-- `POST /v1/audio/transcriptions` — upload a `.dvcf` file, get text back
+- `POST /v1/audio/transcriptions` — upload a `.dvcf` or IMBE `.mbe` file, get text back
 - `GET /health` — model status, format, device info
 
 Supports all checkpoint formats: SafeTensors (`.safetensors`), ONNX (`.onnx`), and PyTorch (`.pth`).
