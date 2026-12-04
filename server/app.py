@@ -2,7 +2,7 @@
 """FastAPI transcription server for IMBE ASR.
 
 Endpoints:
-    POST /v1/audio/transcriptions  — upload a .dvcf file, get text back
+    POST /v1/audio/transcriptions  — upload a .dvcf or IMBE .mbe file, get text back
     GET  /health                   — model/server status
 
 Environment variables:
@@ -30,7 +30,7 @@ PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.inference import load_model, load_stats, transcribe, _read_dvcf_file, OnnxModel
+from src.inference import load_model, load_stats, transcribe, _read_codec_file, OnnxModel
 from src.tokenizer import decode_greedy
 from src.precompute import decode_frame_vectors
 
@@ -168,7 +168,10 @@ async def transcribe_audio(file: UploadFile = File(...)):
         t0 = time.time()
 
         # Parse TAP file → IMBE frame vectors
-        fv, tgid = _read_dvcf_file(tmp_path)
+        try:
+            fv, tgid = _read_codec_file(tmp_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         if fv.shape[0] < _min_frames:
             raise HTTPException(

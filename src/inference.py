@@ -220,6 +220,38 @@ def _read_dvcf_file(path, strip_silence=True, max_errors=10):
     return fv, tgid
 
 
+def _codec_paths(directory):
+    return sorted(path for path in directory.rglob("*")
+                  if path.is_file() and path.suffix.lower() in (".dvcf", ".mbe"))
+
+
+def _retry_codec_path(path, incomplete):
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return False
+    signature = (stat.st_size, stat.st_mtime_ns)
+    previous = incomplete.get(str(path))
+    incomplete[str(path)] = signature
+    return signature != previous
+
+
+def _read_codec_file(path, strip_silence=True, max_errors=10):
+    from pathlib import Path
+    reader = _read_mbe_file if Path(path).suffix.lower() == ".mbe" else _read_dvcf_file
+    return reader(path, strip_silence=strip_silence, max_errors=max_errors)
+
+
+def _read_mbe_file(path, strip_silence=True, max_errors=10):
+    """Read sdrtrunk IMBE frames into the existing parameter pipeline."""
+    from .mbe import read_mbe
+    rows, tgid = read_mbe(path, max_errors=max_errors)
+    fv = np.asarray(rows, dtype=np.int16).reshape((-1, 8))
+    if strip_silence and len(fv):
+        fv = _strip_silence_frames(fv)
+    return fv, tgid
+
+
 def _strip_silence_frames(fv):
     """Remove P25 signaling/silence frames from IMBE codeword array.
 
@@ -434,9 +466,12 @@ def main():
     parser.add_argument("--stats", default=None,
                         help="Stats NPZ (default: same dir as checkpoint)")
     parser.add_argument("--npz", default=None, help="NPZ file to transcribe")
-    parser.add_argument("--dvcf-file", default=None, help="TAP file to transcribe")
+    codec_input = parser.add_mutually_exclusive_group()
+    codec_input.add_argument("--dvcf-file", default=None, help="TAP file to transcribe")
+    codec_input.add_argument("--mbe-file", default=None,
+                             help="sdrtrunk P25 Phase 1 IMBE .mbe file to transcribe")
     parser.add_argument("--watch", default=None,
-                        help="Watch directory for new .dvcf files and transcribe")
+                        help="Watch directory for new .dvcf and IMBE .mbe files and transcribe")
     parser.add_argument("--min-frames", type=int, default=10,
                         help="Min frames to attempt transcription (default: 10)")
     parser.add_argument("--stream", action="store_true",
@@ -555,21 +590,23 @@ def main():
             hyp = transcribe(model, feats, device)
             print("HYP: %s" % hyp)
 
-    elif args.dvcf_file:
+    elif args.dvcf_file or args.mbe_file:
         # Decode TAP file through libimbe first
         from .precompute import decode_frame_vectors
 
-        fv, tgid = _read_dvcf_file(args.dvcf_file)
+        path = args.mbe_file or args.dvcf_file
+        reader = _read_mbe_file if args.mbe_file else _read_dvcf_file
+        fv, tgid = reader(path)
         if fv.shape[0] < args.min_frames:
             print("TAP: %s -- too short (%d frames), skipping" %
-                  (args.dvcf_file, fv.shape[0]))
+                  (path, fv.shape[0]))
         else:
             raw_params = decode_frame_vectors(fv)
             feats = (raw_params.astype(np.float32) - mean) / std
 
             dur = feats.shape[0] * 0.020
             print("TAP: %s (%.1fs, %d frames, tgid=%s)" %
-                  (args.dvcf_file, dur, feats.shape[0], tgid))
+                  (path, dur, feats.shape[0], tgid))
             print()
 
             if args.stream:
@@ -590,21 +627,22 @@ def main():
             print("ERROR: watch directory not found: %s" % watch_dir)
             sys.exit(1)
 
-        print("Watching %s for new .dvcf files..." % watch_dir)
+        print("Watching %s for new .dvcf and IMBE .mbe files..." % watch_dir)
         print("Press Ctrl-C to stop.\n")
 
         seen = set()
         # Pre-populate with existing files so we only transcribe new ones
-        for p in watch_dir.rglob("*.dvcf"):
+        for p in _codec_paths(watch_dir):
             seen.add(str(p))
         print("(skipping %d existing files)\n" % len(seen))
 
+        incomplete = {}
         try:
             while True:
                 new_files = []
-                for p in sorted(watch_dir.rglob("*.dvcf")):
+                for p in _codec_paths(watch_dir):
                     sp = str(p)
-                    if sp not in seen:
+                    if sp not in seen and _retry_codec_path(p, incomplete):
                         seen.add(sp)
                         new_files.append(p)
 
@@ -612,10 +650,17 @@ def main():
                     # Wait briefly for file to finish writing
                     time.sleep(0.2)
                     try:
-                        fv, tgid = _read_dvcf_file(str(tap_path))
+                        fv, tgid = _read_codec_file(str(tap_path))
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        # A recorder can create the final filename before closing its JSON.
+                        # Retry only after the content changes, not on every polling tick.
+                        seen.discard(str(tap_path))
+                        continue
                     except Exception as e:
+                        incomplete.pop(str(tap_path), None)
                         print("[ERR] %s: %s" % (tap_path.name, e))
                         continue
+                    incomplete.pop(str(tap_path), None)
 
                     if fv.shape[0] < args.min_frames:
                         continue
@@ -628,7 +673,6 @@ def main():
                     hyp = transcribe(model, feats, device)
                     dt = (time.time() - t0) * 1000
 
-                    ts = tap_path.stem.split("-")[1].split("_")[0]
                     print("[TG=%s] (%.1fs, %.0fms) %s" %
                           (tgid, dur, dt, tap_path.name))
                     print("  >> %s" % hyp)
@@ -641,7 +685,7 @@ def main():
 
     else:
         parser.print_help()
-        print("\nProvide --npz, --dvcf-file, --watch, or --all-val")
+        print("\nProvide --npz, --dvcf-file, --mbe-file, --watch, or --all-val")
 
 
 if __name__ == "__main__":

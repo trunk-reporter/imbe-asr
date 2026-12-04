@@ -32,6 +32,7 @@ For live P25 radio, you also need:
 """
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -103,13 +104,14 @@ def transcribe_file(path, model, mean, std, decoder):
             print(f"WARNING: {path} has no raw_params, skipping")
             return None
         raw = d["raw_params"].astype(np.float32)
-    elif path.endswith(".dvcf"):
-        from src.inference import _read_dvcf_file
-        frames = _read_dvcf_file(path)
-        if not frames:
+    elif path.lower().endswith((".dvcf", ".mbe")):
+        from src.inference import _read_codec_file
+        from src.precompute import decode_frame_vectors
+        frames, _ = _read_codec_file(path)
+        if len(frames) == 0:
             print(f"WARNING: {path} yielded no frames, skipping")
             return None
-        raw = np.array(frames, dtype=np.float32)
+        raw = decode_frame_vectors(frames).astype(np.float32)
     else:
         print(f"WARNING: unsupported format {path}, skipping")
         return None
@@ -125,19 +127,30 @@ def transcribe_file(path, model, mean, std, decoder):
 
 
 def watch_directory(watch_dir, model, mean, std, decoder, interval=1.0):
-    print(f"Watching {watch_dir} for new .dvcf files... (Ctrl+C to stop)")
-    seen = set(os.listdir(watch_dir))
+    print(f"Watching {watch_dir} for new .dvcf and IMBE .mbe files... (Ctrl+C to stop)")
+    from pathlib import Path
+    from src.inference import _codec_paths, _retry_codec_path
+    directory = Path(watch_dir)
+    seen = {str(path) for path in _codec_paths(directory)}
+    incomplete = {}
     while True:
         try:
             time.sleep(interval)
-            current = set(os.listdir(watch_dir))
-            new_files = [f for f in (current - seen) if f.endswith(".dvcf")]
-            for fname in sorted(new_files):
-                path = os.path.join(watch_dir, fname)
-                text = transcribe_file(path, model, mean, std, decoder)
+            for path in _codec_paths(directory):
+                key = str(path)
+                if key in seen or not _retry_codec_path(path, incomplete):
+                    continue
+                try:
+                    text = transcribe_file(key, model, mean, std, decoder)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                except (ValueError, OSError) as exc:
+                    print(f"WARNING: {path.name}: {exc}")
+                    text = None
+                seen.add(key)
+                incomplete.pop(key, None)
                 if text:
-                    print(f"{fname}: {text}")
-            seen = current
+                    print(f"{path.name}: {text}")
         except KeyboardInterrupt:
             print("\nStopped.")
             break
